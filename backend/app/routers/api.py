@@ -5,7 +5,7 @@ from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import events, state, db, sim
+from .. import events, state, db, sim, recording
 from ..state import Err
 from ..state_helpers import now
 
@@ -108,8 +108,9 @@ def join(body: JoinIn):
 def me(request: Request):
     s, u, m = auth(request)
     state.touch_user(u["id"])
-    snap = run(state.snapshot, m["id"])
-    snap["me"] = {"id": u["id"], "name": u["name"], "role": u["role"], "status": u["status"]}
+    snap = run(state.snapshot, m["id"], u["id"])
+    snap["me"] = {"id": u["id"], "name": u["name"], "role": u["role"], "status": u["status"],
+                  "sourceMarker": u["source_marker"]}
     snap["inviteCode"] = m["invite_code"]
     return ok(snap)
 
@@ -289,6 +290,195 @@ def pause_scenario():
     return ok(sim.pause())
 
 
+# ---------------------------------------------------------------- recording
+class ConsentIn(BaseModel):
+    granted: bool
+
+
+class UtteranceIn(BaseModel):
+    text: str = Field(min_length=1, max_length=300)
+    kind: str = "UTTERANCE"
+    toUserId: str | None = None
+
+
+class DeletionIn(BaseModel):
+    reason: str = Field(default="", max_length=300)
+
+
+class DecideIn(BaseModel):
+    approve: bool
+    note: str = ""
+    retentionPolicy: str = ""
+
+
+class GrantIn(BaseModel):
+    userId: str
+    note: str = ""
+    ttlSeconds: float | None = None
+
+
+class ScopeIn(BaseModel):
+    scope: str
+    note: str = ""
+    userIds: list[str] = Field(default_factory=list)
+
+
+class RedeemIn(BaseModel):
+    token: str = Field(min_length=8)
+
+
+def auth_recording(request: Request):
+    """Standard auth, plus a narrow post-meeting path for the HOST only.
+
+    Ending a meeting revokes every normal session (share/material stay 401),
+    but the host still has to verify and archive the recording afterwards. The
+    host's own session row is kept alive and admitted only by recording routes.
+    """
+    got = state.session_valid(request.cookies.get(COOKIE))
+    if got is not None:
+        return got
+    sid = request.cookies.get(COOKIE)
+    if sid:
+        s = db.q1("SELECT * FROM sessions WHERE id=? AND revoked=0", (sid,))
+        if s is not None:
+            u = db.q1("SELECT * FROM users WHERE id=?", (s["user_id"],))
+            m = db.q1("SELECT * FROM meetings WHERE id=?", (s["meeting_id"],))
+            if u is not None and m is not None and u["role"] == "HOST":
+                return s, u, m
+    raise HTTPException(status_code=401, detail="会话无效：请重新加入，或该成员已被移出/会议已结束")
+
+
+@router.get("/recording")
+def recording_state(request: Request):
+    s, u, m = auth_recording(request)
+    return ok(recording.snapshot_recording(m["id"], u["id"]))
+
+
+@router.post("/recording/consent")
+def recording_consent(body: ConsentIn, request: Request):
+    s, u, m = auth(request)
+    return ok(run(recording.set_consent, m["id"], u["id"], body.granted))
+
+
+@router.post("/recording/start")
+def recording_start(request: Request):
+    s, u, m = auth(request)
+    return ok(run(recording.start, m["id"], u["id"]))
+
+
+@router.post("/recording/stop")
+def recording_stop(request: Request):
+    s, u, m = auth(request)
+    return ok(run(recording.stop, m["id"], u["id"]))
+
+
+@router.post("/recording/archive")
+def recording_archive(request: Request):
+    s, u, m = auth_recording(request)
+    return ok(run(recording.archive, m["id"], u["id"]))
+
+
+@router.get("/recording/timeline")
+def recording_timeline(request: Request):
+    s, u, m = auth_recording(request)
+    return ok(run(recording.archive_view, m["id"]))
+
+
+@router.get("/recording/download")
+def recording_download(request: Request):
+    s, u, m = auth_recording(request)
+    path, sha = run(recording.download_archive, m["id"])
+    with open(path, "rb") as f:
+        content = f.read()
+    return Response(
+        content=content, media_type="application/x-ndjson",
+        headers={
+            "Content-Disposition": f'attachment; filename="recording-{m["id"]}.jsonl"',
+            "X-Archive-Sha256": sha, "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/recording/utterance")
+def recording_utterance(body: UtteranceIn, request: Request):
+    s, u, m = auth(request)
+    kind = "PRIVATE" if body.kind == "PRIVATE" else "UTTERANCE"
+    return ok(run(recording.add_utterance, m["id"], u["id"], body.text, kind, body.toUserId))
+
+
+@router.post("/recording/deletion-requests")
+def recording_deletion_request(body: DeletionIn, request: Request):
+    s, u, m = auth(request)
+    return ok(run(recording.request_deletion, m["id"], u["id"], body.reason))
+
+
+@router.get("/recording/deletion-requests")
+def recording_deletion_list(request: Request):
+    s, u, m = auth_recording(request)
+    return ok(run(recording.list_deletion_requests, m["id"], u["id"]))
+
+
+@router.post("/recording/deletion-requests/{request_id}/decide")
+def recording_deletion_decide(request_id: str, body: DecideIn, request: Request):
+    s, u, m = auth_recording(request)
+    return ok(run(recording.decide_deletion, m["id"], u["id"], request_id, body.approve,
+                  body.note, body.retentionPolicy))
+
+
+@router.post("/recording/grants")
+def recording_grant_create(body: GrantIn, request: Request):
+    s, u, m = auth_recording(request)
+    return ok(run(recording.create_grant, m["id"], u["id"], body.userId, body.note,
+                  body.ttlSeconds))
+
+
+@router.get("/recording/grants")
+def recording_grant_list(request: Request):
+    s, u, m = auth_recording(request)
+    return ok(run(recording.list_grants, m["id"], u["id"]))
+
+
+@router.post("/recording/grants/{grant_id}/revoke")
+def recording_grant_revoke(grant_id: str, request: Request):
+    s, u, m = auth_recording(request)
+    run(recording.revoke_grant, m["id"], u["id"], grant_id)
+    return ok()
+
+
+@router.post("/recording/decks/{deck_id}/scope")
+def recording_deck_scope(deck_id: str, body: ScopeIn, request: Request):
+    s, u, m = auth(request)
+    return ok(run(recording.set_deck_scope, m["id"], u["id"], deck_id, body.scope, body.note,
+                  body.userIds))
+
+
+# ----------------------------- archive access via fresh, revocable grants
+@router.post("/archive/redeem")
+def archive_redeem(body: RedeemIn):
+    return ok(run(recording.redeem_grant, body.token))
+
+
+@router.get("/archive/view")
+def archive_view(request: Request):
+    g = run(recording.auth_grant_request, request)
+    return ok(run(recording.archive_view, g["meeting_id"], g))
+
+
+@router.get("/archive/download")
+def archive_download(request: Request):
+    g = run(recording.auth_grant_request, request)
+    path, sha = run(recording.download_archive, g["meeting_id"])
+    with open(path, "rb") as f:
+        content = f.read()
+    return Response(
+        content=content, media_type="application/x-ndjson",
+        headers={
+            "Content-Disposition": f'attachment; filename="recording-{g["meeting_id"]}.jsonl"',
+            "X-Archive-Sha256": sha, "Cache-Control": "no-store",
+        },
+    )
+
+
 # ----------------------------------------------------------------------- SSE
 @router.get("/events")
 async def sse(request: Request):
@@ -302,7 +492,7 @@ async def sse(request: Request):
 
     async def gen():
         try:
-            snap = await asyncio.to_thread(state.snapshot, mid)
+            snap = await asyncio.to_thread(state.snapshot, mid, uid_)
             yield "event: snapshot\ndata: " + json.dumps(
                 {"type": "snapshot", "payload": snap, "id": 0}) + "\n\n"
             while True:

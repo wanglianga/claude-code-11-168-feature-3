@@ -12,9 +12,14 @@ import { MemberPanel } from "./components/MemberPanel";
 import { MaterialsPanel } from "./components/MaterialsPanel";
 import { BrowsingPanel } from "./components/BrowsingPanel";
 import { TransportPanel } from "./components/TransportPanel";
+import { RecordingPanel } from "./components/RecordingPanel";
+import { ReplayView } from "./components/ReplayView";
+import { ArchiveConsole } from "./components/ArchiveConsole";
 
 export function App() {
-  const [screen, setScreen] = useState<"lobby" | "room">("lobby");
+  const [screen, setScreen] = useState<"lobby" | "room" | "replay" | "archive">("lobby");
+  const [archiveToken, setArchiveToken] = useState<string | null>(null);
+  const [replayReturn, setReplayReturn] = useState<"room" | "archive" | "lobby">("lobby");
   const live = useLiveSession(screen === "room");
   const snap: Snapshot | null = live.snapshot;
   const me = snap?.members.find((m) => m.id === snap?.me?.id);
@@ -160,8 +165,44 @@ export function App() {
     }
   };
 
+  if (screen === "replay") {
+    return (
+      <ReplayView
+        token={archiveToken}
+        onBack={() => {
+          const ret = replayReturn;
+          setArchiveToken(null);
+          setScreen(ret === "room" ? "room" : ret === "archive" ? "archive" : "lobby");
+        }}
+      />
+    );
+  }
+
+  if (screen === "archive") {
+    return (
+      <ArchiveConsole
+        onBack={() => setScreen("lobby")}
+        onOpenReplay={() => {
+          setArchiveToken(null);
+          setReplayReturn("archive");
+          setScreen("replay");
+        }}
+        notify={notify}
+      />
+    );
+  }
+
   if (screen === "lobby") {
-    return <Lobby onReady={() => setScreen("room")} />;
+    return (
+      <Lobby
+        onReady={() => setScreen("room")}
+        onOpenArchive={(token) => {
+          setArchiveToken(token);
+          setReplayReturn("lobby");
+          setScreen("replay");
+        }}
+      />
+    );
   }
 
   const endedEvent = live.eventLog.some((e) => e.type === "meeting_ended");
@@ -170,8 +211,18 @@ export function App() {
     return (
       <div className="ended-screen">
         <h2>会议已结束</h2>
-        <p>所有会话都已失效。旧会话的请求不会再获得新资料或共享状态，共享页停在最后的位置。</p>
-        <button className="primary" onClick={() => window.location.reload()}>
+        <p>所有普通会话都已失效。旧会话的请求不会再获得新资料或共享状态，共享页停在最后的位置。</p>
+        {me?.role === "HOST" && (
+          <>
+            <p className="small dim">
+              作为主持人，你仍可在会后核对录制归档：完整性校验、删除申请审批与新的受控分享授权。
+            </p>
+            <button className="primary" onClick={() => setScreen("archive")}>
+              进入归档工作台
+            </button>
+          </>
+        )}
+        <button className="ghost" onClick={() => window.location.reload()}>
           返回入口
         </button>
       </div>
@@ -281,6 +332,7 @@ export function App() {
             markerDeckId={markerDeckId}
             markers={markers}
             canMark={isAdmitted}
+            members={snap.members}
             onUpload={async (f) => {
               await api.uploadDeck(f);
               notify("ok", "资料已作为候选上传，需正式切换后才共享");
@@ -302,6 +354,19 @@ export function App() {
               const mk = await api.addMarker(markerDeckId, targetPage, note);
               setMarkers((ms) => [...ms, mk as Marker]);
             }}
+          />
+          <RecordingPanel
+            recording={snap.recording}
+            members={snap.members}
+            me={me}
+            isHost={isHost}
+            onChanged={() => live.forceRefresh()}
+            onOpenReplay={() => {
+              setArchiveToken(null);
+              setReplayReturn("room");
+              setScreen("replay");
+            }}
+            notify={notify}
           />
         </aside>
 

@@ -67,6 +67,35 @@ export const api = {
   pauseScenario: () => request<any>("/transport/pause-scenario"),
   pageUrl: (deckId: string, page: number) =>
     `/api/decks/${encodeURIComponent(deckId)}/pages/${page}`,
+
+  // ------------------------------------------------------------- recording
+  recordingState: () => request<any>("/recording"),
+  setConsent: (granted: boolean) => post("/recording/consent", { granted }),
+  startRecording: () => post("/recording/start"),
+  stopRecording: () => post("/recording/stop"),
+  archiveRecording: () => post("/recording/archive"),
+  recordingTimeline: () => request<any>("/recording/timeline"),
+  utter: (text: string, kind: "UTTERANCE" | "PRIVATE" = "UTTERANCE", toUserId?: string) =>
+    post("/recording/utterance", { text, kind, toUserId: toUserId ?? null }),
+  requestDeletion: (reason: string) =>
+    post("/recording/deletion-requests", { reason }),
+  deletionRequests: () => request<any[]>("/recording/deletion-requests"),
+  decideDeletion: (requestId: string, approve: boolean, note: string, retentionPolicy: string) =>
+    post(`/recording/deletion-requests/${encodeURIComponent(requestId)}/decide`,
+      { approve, note, retentionPolicy }),
+  createGrant: (userId: string, note: string, ttlSeconds?: number) =>
+    post("/recording/grants", { userId, note, ttlSeconds: ttlSeconds ?? null }),
+  grants: () => request<any[]>("/recording/grants"),
+  revokeGrant: (grantId: string) =>
+    post(`/recording/grants/${encodeURIComponent(grantId)}/revoke`),
+  setDeckScope: (deckId: string, scope: string, note: string, userIds: string[]) =>
+    post(`/recording/decks/${encodeURIComponent(deckId)}/scope`, { scope, note, userIds }),
+  redeemArchive: (token: string) => post("/archive/redeem", { token }),
+  archiveView: (token: string) =>
+    request<any>(`/archive/view?token=${encodeURIComponent(token)}`),
+  archiveDownloadUrl: (token: string) =>
+    `/api/archive/download?token=${encodeURIComponent(token)}`,
+  recordingDownloadUrl: () => "/api/recording/download",
 };
 
 export async function fetchPageBytes(deckId: string, page: number, signal?: AbortSignal) {

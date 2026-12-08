@@ -6,11 +6,15 @@ import { api, ApiError } from "../lib/api";
  * Success stores only the session cookie; membership state always comes from
  * the server, never from what this tab last displayed.
  */
-export function Lobby({ onReady }: { onReady: (kind: "host" | "join") => void }) {
-  const [tab, setTab] = useState<"join" | "create">("join");
+export function Lobby({ onReady, onOpenArchive }: {
+  onReady: (kind: "host" | "join") => void;
+  onOpenArchive: (token: string) => void;
+}) {
+  const [tab, setTab] = useState<"join" | "create" | "archive">("join");
   const [title, setTitle] = useState("");
   const [code, setCode] = useState("");
   const [name, setName] = useState("");
+  const [archiveToken, setArchiveToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -22,10 +26,14 @@ export function Lobby({ onReady }: { onReady: (kind: "host" | "join") => void })
       if (tab === "create") {
         await api.createMeeting(title || "产品评审会");
         onReady("host");
-      } else {
+      } else if (tab === "join") {
         if (!code.trim()) throw new Error("请输入邀请码");
         await api.join(code.trim(), name);
         onReady("join");
+      } else {
+        if (!archiveToken.trim()) throw new Error("请输入归档授权码");
+        await api.redeemArchive(archiveToken.trim());
+        onOpenArchive(archiveToken.trim());
       }
     } catch (e: any) {
       setError(e instanceof ApiError ? e.message : e?.message || "操作失败");
@@ -82,6 +90,13 @@ export function Lobby({ onReady }: { onReady: (kind: "host" | "join") => void })
           >
             发起会议
           </button>
+          <button
+            type="button"
+            className={tab === "archive" ? "active" : ""}
+            onClick={() => setTab("archive")}
+          >
+            归档回放
+          </button>
         </div>
 
         {tab === "join" ? (
@@ -99,9 +114,9 @@ export function Lobby({ onReady }: { onReady: (kind: "host" | "join") => void })
               你的名字
               <input value={name} onChange={(e) => setName(e.target.value)} placeholder="参会者姓名" />
             </label>
-            <p className="hint">加入后先进入等待区，主持人批准后才能看到资料。</p>
+            <p className="hint">加入后先进入等待区，主持人批准后才能看到资料。参会不等于同意录制。</p>
           </>
-        ) : (
+        ) : tab === "create" ? (
           <>
             <label>
               会议名称
@@ -113,7 +128,22 @@ export function Lobby({ onReady }: { onReady: (kind: "host" | "join") => void })
               />
             </label>
             <p className="hint">
-              发起后你会得到邀请码和主持控制权；默认在等待区批准参会者。
+              发起后你会得到邀请码和主持控制权；默认在等待区批准参会者。录制需逐人取得本人同意。
+            </p>
+          </>
+        ) : (
+          <>
+            <label>
+              归档授权码
+              <input
+                value={archiveToken}
+                onChange={(e) => setArchiveToken(e.target.value)}
+                placeholder="主持人单独分享的一次性授权码"
+                autoFocus
+              />
+            </label>
+            <p className="hint">
+              归档访问仅限本次获准名单；离会不会自动获得文件，主持人分享需重新授权，无长期公开链接。
             </p>
           </>
         )}
@@ -121,7 +151,7 @@ export function Lobby({ onReady }: { onReady: (kind: "host" | "join") => void })
         {error && <div className="error-box">{error}</div>}
 
         <button className="primary" type="submit" disabled={busy}>
-          {busy ? "处理中…" : tab === "create" ? "创建会议" : "加入会议"}
+          {busy ? "处理中…" : tab === "create" ? "创建会议" : tab === "archive" ? "打开受控回放" : "加入会议"}
         </button>
       </form>
     </div>

@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { api } from "../lib/api";
 import { fmtBytes } from "../lib/format";
-import type { DeckSummary, Marker } from "../types";
+import type { DeckSummary, Marker, Member } from "../types";
 
 /**
  * Host material control + per-user personal markers. Uploads always land as a
@@ -16,6 +16,7 @@ export function MaterialsPanel({
   markerDeckId,
   markers,
   canMark,
+  members,
   onUpload,
   onSimulated,
   onActivate,
@@ -28,6 +29,7 @@ export function MaterialsPanel({
   markerDeckId: string | null;
   markers: Marker[];
   canMark: boolean;
+  members: Member[];
   onUpload: (f: File) => Promise<void>;
   onSimulated: () => Promise<void>;
   onActivate: (d: DeckSummary) => Promise<void>;
@@ -38,6 +40,9 @@ export function MaterialsPanel({
   const [busy, setBusy] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [err, setErr] = useState<string | null>(null);
+  const [scopeDeck, setScopeDeck] = useState<string | null>(null);
+  const [scopeNote, setScopeNote] = useState("");
+  const [scopeUsers, setScopeUsers] = useState<string[]>([]);
 
   const guard = async (key: string, fn: () => Promise<void>) => {
     setErr(null);
@@ -49,6 +54,14 @@ export function MaterialsPanel({
     } finally {
       setBusy(null);
     }
+  };
+
+  const admitted = members.filter((m) => m.status === "ADMITTED");
+  const submitScope = async (deckId: string, scope: string) => {
+    await api.setDeckScope(deckId, scope, scopeNote, scope === "GROUP" ? scopeUsers : []);
+    setScopeDeck(null);
+    setScopeNote("");
+    setScopeUsers([]);
   };
 
   return (
@@ -89,8 +102,9 @@ export function MaterialsPanel({
       <ul className="deck-list">
         {decks.map((d) => {
           const isActive = d.id === activeDeckId;
+          const scope = d.recordScope || "MAIN_MEETING";
           return (
-            <li key={d.id} className={`deck ${isActive ? "active" : "candidate"}`}>
+            <li key={d.id} className={`deck ${isActive ? "active" : "candidate"} scope-${scope.toLowerCase()}`}>
               <div className="deck-main">
                 <span className={`deck-badge ${d.status.toLowerCase()}`}>
                   {d.status === "ACTIVE" ? "共享中" : "候选"}
@@ -100,6 +114,12 @@ export function MaterialsPanel({
                   <span className="sub">
                     {d.pageCount} 页 · {d.source === "SIMULATION" ? "模拟传输" : d.source === "UPLOAD" ? "本地上传" : d.source}
                   </span>
+                  <div className="scope-line">
+                    <span className={`scope-tag ${scope.toLowerCase()}`}>
+                      {scope === "MAIN_MEETING" ? "录制来源：主会公开" : scope === "GROUP" ? "录制来源：小组共同内容" : "录制来源：来源不明（停录）"}
+                    </span>
+                    {d.recordNote && <span className="small"> · {d.recordNote}</span>}
+                  </div>
                 </div>
               </div>
               {isHost && (
@@ -122,6 +142,37 @@ export function MaterialsPanel({
                       丢弃
                     </button>
                   )}
+                  <button className="ghost tiny" onClick={() => { setScopeDeck(scopeDeck === d.id ? null : d.id); setScopeUsers(d.scopeUserIds || []); setScopeNote(d.recordNote || ""); }}>
+                    录制来源
+                  </button>
+                </div>
+              )}
+              {isHost && scopeDeck === d.id && (
+                <div className="scope-editor">
+                  <p className="tiny hint">“主持在共享”不自动等于主持个人内容；来源不明或含未同意者共同内容会停止该材料及整路记录。</p>
+                  <div className="row">
+                    <button className="ghost tiny" disabled={busy === "scope"}
+                      onClick={() => guard("scope", () => submitScope(d.id, "MAIN_MEETING"))}>主会公开</button>
+                    <button className="ghost tiny" disabled={busy === "scope"}
+                      onClick={() => guard("scope", () => submitScope(d.id, "UNKNOWN"))}>来源不明</button>
+                  </div>
+                  <div className="scope-group">
+                    <label className="tiny">小组共同写作来源（这些人都同意才可录）：</label>
+                    <div className="scope-users">
+                      {admitted.map((m) => (
+                        <label key={m.id} className="tiny">
+                          <input type="checkbox" checked={scopeUsers.includes(m.id)}
+                            onChange={(e) => setScopeUsers((us) => e.target.checked ? [...us, m.id] : us.filter((x) => x !== m.id))} />
+                          {m.name} <code>{m.sourceMarker}</code>
+                        </label>
+                      ))}
+                    </div>
+                    <input value={scopeNote} placeholder="材料说明（可选）" onChange={(e) => setScopeNote(e.target.value)} />
+                    <button className="primary tiny" disabled={busy === "scope" || scopeUsers.length === 0}
+                      onClick={() => guard("scope", () => submitScope(d.id, "GROUP"))}>
+                      标记为小组材料
+                    </button>
+                  </div>
                 </div>
               )}
             </li>

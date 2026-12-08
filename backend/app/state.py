@@ -18,6 +18,7 @@ import time
 import uuid
 
 from . import db, sim
+from . import recording
 from .state_helpers import Err, clamp_page, meeting, now, uid, user  # noqa: F401
 
 PREP_KIND = "NEAR_PAGE_WINDOW"
@@ -43,6 +44,8 @@ def tick() -> None:
             from .events import publish
 
             publish(mid, "presence", {"ts": t})
+    # Drive the per-second composite-recorder gate for every live meeting.
+    recording.tick_all()
 
 
 def _touch(mid: str) -> None:
@@ -99,15 +102,16 @@ def create_meeting(title: str) -> dict:
     host_id = uid("u")
     t = now()
     code = "R" + uuid.uuid4().hex[:5].upper()
+    host_marker = recording.assign_marker(mid)
     db.ex(
         "INSERT INTO meetings (id,title,invite_code,host_id,current_deck_id,shared_page,"
         "control_kind,host_connected,host_paused_until,pinned_deck_id,pinned_page,pinned_x,pinned_y,"
         "ended,created_at) VALUES (?,?,?,?,NULL,2,'HOST',1,?,NULL,NULL,NULL,NULL,0,?)",
         (mid, title.strip()[:120] or "未命名会议", code, host_id, t + HOST_CONNECT_TTL, t),
     )
-    db.ex("INSERT INTO users (id,meeting_id,name,role,status,online,last_seen,joined_at,admitted_at) "
-          "VALUES (?,?,?,?,?,?,?,?,?)",
-          (host_id, mid, "主持人", "HOST", "ADMITTED", 1, t, t, t))
+    db.ex("INSERT INTO users (id,meeting_id,name,role,status,online,last_seen,joined_at,admitted_at,"
+          "source_marker) VALUES (?,?,?,?,?,?,?,?,?,?)",
+          (host_id, mid, "主持人", "HOST", "ADMITTED", 1, t, t, t, host_marker))
     db.ex("INSERT INTO meta (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
           (f"meeting:{mid}:simulated", "pending"))
     sid = add_session(host_id, mid)
@@ -124,13 +128,15 @@ def join(invite_code: str, name: str) -> dict:
     label = (name or "").strip()[:40] or "参会者"
     uid_ = uid("u")
     t = now()
-    db.ex("INSERT INTO users (id,meeting_id,name,role,status,online,last_seen,joined_at) "
-          "VALUES (?,?,?,?,?,?,?,?)", (uid_, m["id"], label, "PARTICIPANT", "WAITING", 0, t, t))
+    marker = recording.assign_marker(m["id"])
+    db.ex("INSERT INTO users (id,meeting_id,name,role,status,online,last_seen,joined_at,"
+          "source_marker) VALUES (?,?,?,?,?,?,?,?,?)",
+          (uid_, m["id"], label, "PARTICIPANT", "WAITING", 0, t, t, marker))
     sid = add_session(uid_, m["id"])
     db.commit()
     _emit(m["id"], "member_changed", {"userId": uid_, "status": "WAITING"})
     return {"meeting": describe_meeting(m), "userId": uid_, "session": sid,
-            "role": "PARTICIPANT", "name": label}
+            "role": "PARTICIPANT", "name": label, "sourceMarker": marker}
 
 
 def _require_open(m) -> None:
@@ -197,9 +203,16 @@ def end_meeting(mid: str, uid_: str) -> None:
     if m["ended"]:
         return
     _require_host(m, uid_)
+    # Ending only stops new recording; archiving still requires a separate
+    # verification step and never auto-claims completeness.
+    recording.stop_on_end(mid)
     db.ex("UPDATE meetings SET ended=1, ended_at=?, control_alert=0, handover_from=NULL, "
           "handover_to=NULL WHERE id=?", (now(), mid))
-    db.ex("UPDATE sessions SET revoked=1 WHERE meeting_id=?", (mid,))
+    # Participant sessions are revoked. The host's own session stays alive so
+    # they can run the post-meeting archive verification; normal session_valid
+    # still returns None for an ended meeting, so all non-recording routes 401.
+    db.ex("UPDATE sessions SET revoked=1 WHERE meeting_id=? AND user_id<>?",
+          (mid, m["host_id"]))
     db.ex("UPDATE users SET status='REMOVED', online=0, removed_at=? WHERE meeting_id=? "
           "AND role='PARTICIPANT'", (now(), mid))
     db.commit()
@@ -642,7 +655,7 @@ def session_valid(session_id: str):
 
 
 # ------------------------------------------------------------------ snapshot
-def snapshot(mid: str) -> dict:
+def snapshot(mid: str, viewer_uid: str = "") -> dict:
     tick()
     m = _get_meeting(mid)
     users = db.q("SELECT * FROM users WHERE meeting_id=? ORDER BY joined_at", (mid,))
@@ -660,10 +673,10 @@ def snapshot(mid: str) -> dict:
         "members": [
             {"id": u["id"], "name": u["name"], "role": u["role"], "status": u["status"],
              "online": bool(u["online"]), "joinedAt": u["joined_at"],
-             "admitted": u["admitted_at"] is not None}
+             "admitted": u["admitted_at"] is not None, "sourceMarker": u["source_marker"]}
             for u in users
         ],
-        "decks": [deck_summary(d["id"]) for d in decks],
+        "decks": [_deck_summary_with_scope(deck_summary(d["id"]), d) for d in decks],
         "share": {
             "deckId": active["id"] if active else None,
             "page": int(m["shared_page"]),
@@ -684,5 +697,13 @@ def snapshot(mid: str) -> dict:
             "windowOffsets": [-1, 0, 1],
             **sim.params(),
         },
+        "recording": recording.snapshot_recording(mid, viewer_uid),
         "serverTime": now(),
     }
+
+
+def _deck_summary_with_scope(summary: dict, d) -> dict:
+    summary["recordScope"] = d["record_scope"] if "record_scope" in d.keys() else "MAIN_MEETING"
+    summary["recordNote"] = d["record_note"] if "record_note" in d.keys() else ""
+    summary["scopeUserIds"] = json.loads(d["scope_user_ids"]) if "scope_user_ids" in d.keys() and d["scope_user_ids"] else []
+    return summary
